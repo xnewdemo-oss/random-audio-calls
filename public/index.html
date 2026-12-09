@@ -1,1 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hello Stranger – random audio calls</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#E9E6FF;--ink:#1B1750;--card:#fff;--accent:#FFB020;--soft:#6B67A8;--danger:#D6336C}
+@media (prefers-color-scheme:dark){:root{--bg:#15123A;--ink:#EFEDFF;--card:#221E5A;--soft:#A6A2E0}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;padding:16px}
+main{width:100%;max-width:420px;background:var(--card);border-radius:28px;padding:32px 24px;text-align:center;box-shadow:0 20px 50px rgba(27,23,80,.18)}
+h1{font-family:'Bricolage Grotesque',Inter,sans-serif;font-weight:800;font-size:2.2rem;margin:0 0 6px;letter-spacing:-.02em}
+p.sub{margin:0 0 28px;color:var(--soft)}
+.orb{width:150px;height:150px;border-radius:50%;margin:0 auto 20px;background:var(--accent);display:grid;place-items:center;font-size:3.2rem;transition:transform .2s}
+.orb.live{animation:pulse 1.6s ease-in-out infinite}
+.orb.wait{background:var(--soft);animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{50%{transform:scale(1.08);box-shadow:0 0 0 22px rgba(255,176,32,.2)}}
+@media (prefers-reduced-motion:reduce){.orb{animation:none!important}}
+#status{font-weight:600;min-height:1.5em;margin-bottom:6px}
+#online{font-size:.85rem;color:var(--soft);margin-bottom:24px}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+button{font:inherit;font-weight:600;border:0;border-radius:999px;padding:14px 22px;cursor:pointer;background:var(--ink);color:var(--bg)}
+button.primary{background:var(--accent);color:#1B1750;font-size:1.05rem;padding:16px 34px}
+button.danger{background:var(--danger);color:#fff}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button[hidden]{display:none}
+.note{margin-top:22px;font-size:.78rem;color:var(--soft)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Hello Stranger</h1>
+  <p class="sub">Random voice calls. No sign-up.</p>
+  <div class="orb" id="orb" aria-hidden="true">🎧</div>
+  <div id="status" role="status">Ready when you are</div>
+  <div id="online"></div>
+  <div class="row">
+    <button class="primary" id="start">Start talking</button>
+    <button id="next" hidden>Next person</button>
+    <button id="mute" hidden>Mute</button>
+    <button class="danger" id="stop" hidden>End</button>
+  </div>
+  <p class="note">Be kind. Calls are peer-to-peer and never recorded. Use headphones to avoid echo.</p>
+  <audio id="remote" autoplay></audio>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }] };
+// For calls across strict networks, add a TURN server here, e.g.
+// { urls: 'turn:your.turn.server:3478', username: 'user', credential: 'pass' }
+
+let ws, pc, localStream, muted = false, active = false;
+
+function ui(state, text) {
+  $('status').textContent = text;
+  $('orb').className = 'orb' + (state === 'live' ? ' live' : state === 'wait' ? ' wait' : '');
+  const running = state !== 'idle';
+  $('start').hidden = running;
+  $('next').hidden = !running;
+  $('mute').hidden = state !== 'live';
+  $('stop').hidden = !running;
+}
+
+function connectWS() {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(proto + '://' + location.host);
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error('Cannot reach server'));
+    ws.onclose = () => { if (active) { cleanupPeer(); active = false; ui('idle', 'Disconnected. Start again.'); } };
+    ws.onmessage = onMsg;
+  });
+}
+const send = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
+
+function makePeer(initiator) {
+  pc = new RTCPeerConnection(ICE);
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  pc.ontrack = e => { $('remote').srcObject = e.streams[0]; };
+  pc.onicecandidate = e => e.candidate && send({ type: 'ice', data: e.candidate });
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') ui('live', 'Connected. Say hi!');
+    if (pc.connectionState === 'failed') { ui('wait', 'Connection failed. Finding someone else…'); next(); }
+  };
+  if (initiator) {
+    pc.createOffer().then(o => pc.setLocalDescription(o)).then(() => send({ type: 'offer', data: pc.localDescription }));
+  }
+}
+
+function cleanupPeer() {
+  if (pc) { pc.close(); pc = null; }
+  $('remote').srcObject = null;
+}
+
+async function onMsg(ev) {
+  const m = JSON.parse(ev.data);
+  if (m.type === 'online') $('online').textContent = m.n + ' online';
+  else if (m.type === 'waiting') ui('wait', 'Looking for someone…');
+  else if (m.type === 'matched') { cleanupPeer(); ui('wait', 'Connecting…'); makePeer(m.initiator); }
+  else if (m.type === 'offer') {
+    await pc.setRemoteDescription(m.data);
+    const a = await pc.createAnswer();
+    await pc.setLocalDescription(a);
+    send({ type: 'answer', data: pc.localDescription });
+  }
+  else if (m.type === 'answer') await pc.setRemoteDescription(m.data);
+  else if (m.type === 'ice') { try { await pc.addIceCandidate(m.data); } catch {} }
+  else if (m.type === 'peer-left') { cleanupPeer(); ui('wait', 'They left. Finding someone new…'); send({ type: 'find' }); }
+}
+
+function next() { cleanupPeer(); ui('wait', 'Looking for someone…'); send({ type: 'find' }); }
+
+$('start').onclick = async () => {
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch { return ui('idle', 'Microphone blocked. Allow mic access and try again.'); }
+  try { await connectWS(); } catch (e) { return ui('idle', e.message); }
+  active = true; muted = false; $('mute').textContent = 'Mute';
+  next();
+};
+$('next').onclick = next;
+$('mute').onclick = () => {
+  muted = !muted;
+  localStream.getAudioTracks().forEach(t => (t.enabled = !muted));
+  $('mute').textContent = muted ? 'Unmute' : 'Mute';
+};
+$('stop').onclick = () => {
+  active = false;
+  send({ type: 'leave' });
+  cleanupPeer();
+  localStream && localStream.getTracks().forEach(t => t.stop());
+  ws && ws.close();
+  ui('idle', 'Call ended');
+};
+ui('idle', 'Ready when you are');
+</script>
+</body>
+</html>
 
